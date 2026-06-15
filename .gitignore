@@ -1,0 +1,20 @@
+# Build output
+build/
+cpp/build/
+*.o
+*.a
+*.dylib
+
+# CMake FetchContent (JUCE)
+_deps/
+
+# macOS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+
+# Large model weights — not part of this repo (see README "Model weights").
+*.safetensors
+!assets/*.safetensors
