@@ -15,6 +15,8 @@ corner presets. Bending applies to the Quality (medium DiT) model, layers 4-11.
 
 ## Layout
 
+- `setup.sh` — downloads model weights and builds the plugin in one step (see
+  "Build" below).
 - `Source/` — JUCE plugin (`PluginProcessor`, `PluginEditor` + WebView bridge,
   `MorphEngine` wrapping the streaming engine).
 - `Resources/` — WebView UI (`index.html`, `app.js`, `styles.css`), baked into
@@ -31,6 +33,25 @@ corner presets. Bending applies to the Quality (medium DiT) model, layers 4-11.
 
 Requires macOS, Xcode command line tools (C++20), a Python venv with
 `pip install mlx`, and `brew install sentencepiece`.
+
+### One-step setup
+
+```sh
+./setup.sh
+```
+
+Downloads the model weights (see "Model weights" below) into
+`~/Library/Application Support/SA3 Variations/models`, then runs the cmake
+configure + build below. Extra arguments are passed through to cmake, e.g.:
+
+```sh
+./setup.sh -DMLX_VENV_CMAKE=/path/to/.venv/lib/python3.X/site-packages/mlx/share/cmake/MLX
+```
+
+Set `SKIP_DOWNLOAD=1` or `SKIP_BUILD=1` to run only one half, or
+`SA3_MODELS_DIR=/custom/path` to install the weights elsewhere.
+
+### Manual
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -55,16 +76,28 @@ from disk without rebuilding the plugin.
 ## Model weights
 
 This repo does **not** include the SA3 DiT / SAME-S codec weights
-(multi-GB `.safetensors`) — those live in a separate model distribution.
+(multi-GB `.safetensors`). `./setup.sh` downloads them automatically; to fetch
+them manually instead:
 
-At runtime the plugin looks for a models directory, in order:
+- **Base weights** (medium DiT, SAME-L codec, T5Gemma) — an MLX/safetensors
+  port of Stability AI's `stabilityai/stable-audio-3-optimized` medium bundle,
+  hosted at
+  [maxgraf/sa3-variations-models](https://huggingface.co/maxgraf/sa3-variations-models):
+  `dit_medium_f16.safetensors`, `same_l_encoder_f32.safetensors`,
+  `same_l_decoder_f32.safetensors`, `t5gemma_f16.safetensors`.
+- **Bending directions** — `bending_directions_medium.safetensors` (also
+  included in this repo at `assets/`), hosted at
+  [Danhearn/sa3-drone-bender](https://huggingface.co/Danhearn/sa3-drone-bender).
+
+All five files must live together in one models directory — the orchestrator
+loads `bending_directions_medium.safetensors` as a sibling of
+`dit_medium*.safetensors`.
+
+At runtime the plugin looks for that directory, in order:
 
 1. `SA3_MODELS_DIR` environment variable
 2. `<bundle>/Contents/Resources/models` (if built with `-DSA3_VENDOR_MODELS=ON`)
 3. `~/Library/Application Support/SA3 Realtime/models`
 4. `~/Library/Application Support/SA3 Variations/models`
 
-`assets/bending_directions_medium.safetensors` (the contrastive bending
-directions used by the Bend XY pad in Quality mode) must be copied into that
-same models directory, alongside the medium DiT weights — the orchestrator
-loads it as a sibling of `dit_medium*.safetensors`.
+`setup.sh` installs into (4) by default.
