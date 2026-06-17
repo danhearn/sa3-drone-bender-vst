@@ -157,16 +157,10 @@ juce::WebBrowserComponent::Options buildOptions(SA3SteerableProcessor& processor
                 complete(juce::var());
             })
         // ── live morph controls ───────────────────────────────────────
-        .withNativeFunction("setDenoise",
+        .withNativeFunction("setAmount",
             [&processor](const juce::Array<juce::var>& a,
                          juce::WebBrowserComponent::NativeFunctionCompletion complete) {
-                if (! a.isEmpty()) processor.getEngine().setDenoise((float)(double)a[0]);
-                complete(juce::var());
-            })
-        .withNativeFunction("setSourceBlend",
-            [&processor](const juce::Array<juce::var>& a,
-                         juce::WebBrowserComponent::NativeFunctionCompletion complete) {
-                if (! a.isEmpty()) processor.getEngine().setSourceBlend((float)(double)a[0]);
+                if (! a.isEmpty()) processor.getEngine().setAmount((float)(double)a[0]);
                 complete(juce::var());
             })
         .withNativeFunction("setVelocity",
@@ -181,14 +175,15 @@ juce::WebBrowserComponent::Options buildOptions(SA3SteerableProcessor& processor
                 if (! a.isEmpty()) processor.getEngine().setCfg((float)(double)a[0]);
                 complete(juce::var());
             })
-        .withNativeFunction("setEvolve",
+        .withNativeFunction("setNoiseMode",
             [&processor](const juce::Array<juce::var>& a,
                          juce::WebBrowserComponent::NativeFunctionCompletion complete) {
-                processor.getEngine().setEvolve(! a.isEmpty() && (bool)a[0]);
+                const auto mode = a.isEmpty() ? juce::String("fixed") : a[0].toString();
+                processor.getEngine().setNoiseMode(mode == "drift");
                 complete(juce::var());
             })
-        // setBending(dimIdx, value) — contrastive bending dial (Quality/medium
-        // DiT, layers 4-11; no-op on Live/sm-music). dimIdx in [0,5), value==1.0
+        // setBending(dimIdx, value) — contrastive bending dial (medium DiT,
+        // layers 4-11). dimIdx in [0,5), value==1.0
         // is neutral. See contraster_data_medium/dimensions.json for ordering.
         .withNativeFunction("setBending",
             [&processor](const juce::Array<juce::var>& a,
@@ -204,14 +199,6 @@ juce::WebBrowserComponent::Options buildOptions(SA3SteerableProcessor& processor
                 const juce::String t = a.isEmpty() ? juce::String() : a[0].toString();
                 processor.getEngine().setPrompt(t.toStdString());
                 complete(juce::var());
-            })
-        // setQuality(bool) -> changed:bool. Model family is fixed per generator,
-        // so JS reloads the current source when this returns true.
-        .withNativeFunction("setQuality",
-            [&processor](const juce::Array<juce::var>& a,
-                         juce::WebBrowserComponent::NativeFunctionCompletion complete) {
-                const bool on = ! a.isEmpty() && (bool)a[0];
-                complete(juce::var(processor.getEngine().setQuality(on)));
             })
         .withNativeFunction("getSourcePeaks",
             [&processor](const juce::Array<juce::var>&,
@@ -257,6 +244,23 @@ juce::WebBrowserComponent::Options buildOptions(SA3SteerableProcessor& processor
                     complete(juce::var(e.get()));
                 }
             })
+        .withNativeFunction("requestStartFixedLoop",
+            [&processor](const juce::Array<juce::var>&,
+                         juce::WebBrowserComponent::NativeFunctionCompletion complete) {
+                const bool accepted = processor.getEngine().requestStartFixedLoop(
+                    [complete](juce::var result) { complete(result); });
+                if (! accepted) {
+                    juce::DynamicObject::Ptr e = new juce::DynamicObject();
+                    e->setProperty("ok", false);
+                    e->setProperty("error", "a load/loop-restart is already in progress");
+                    complete(juce::var(e.get()));
+                }
+            })
+        .withNativeFunction("requestNewNoise",
+            [&processor](const juce::Array<juce::var>&,
+                         juce::WebBrowserComponent::NativeFunctionCompletion complete) {
+                complete(juce::var(processor.getEngine().requestNewNoise()));
+            })
         .withNativeFunction("requestStopLoop",
             [&processor](const juce::Array<juce::var>&,
                          juce::WebBrowserComponent::NativeFunctionCompletion complete) {
@@ -289,6 +293,12 @@ juce::WebBrowserComponent::Options buildOptions(SA3SteerableProcessor& processor
                          juce::WebBrowserComponent::NativeFunctionCompletion complete) {
                 if (! a.isEmpty()) processor.getEngine().setDrift((float)(double)a[0]);
                 complete(juce::var());
+            })
+        .withNativeFunction("setDriftAmount",
+            [&processor](const juce::Array<juce::var>& a,
+                         juce::WebBrowserComponent::NativeFunctionCompletion complete) {
+                if (! a.isEmpty()) processor.getEngine().setDrift((float)(double)a[0]);
+                complete(juce::var());
             });
 }
 
@@ -315,10 +325,9 @@ void SA3SteerableProcessorEditor::timerCallback()
     o->setProperty("playing",     s.playing);
     o->setProperty("progress",    s.progress);
     o->setProperty("loopSecs",    s.loopSecs);
-    o->setProperty("denoise",     s.denoise);
-    o->setProperty("sourceBlend", s.sourceBlend);
+    o->setProperty("amount",      s.amount);
     o->setProperty("velocity",    s.velocity);
-    o->setProperty("evolve",      s.evolve);
+    o->setProperty("noiseMode",   s.noiseDrift ? "drift" : "fixed");
     o->setProperty("tickMs",      s.tickMs);
     o->setProperty("decodeMs",    s.decodeMs);
     o->setProperty("completions", (int)s.completions);

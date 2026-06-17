@@ -202,10 +202,14 @@ void MorphEngine::loaderThreadMain(juce::MemoryBlock bytes, int peaks_n,
         cfg.seconds = (float)window_secs;
         cfg.depth   = 2;
         cfg.steps   = juce::jlimit(2, 16, steps_.load(std::memory_order_acquire));
-        cfg.family  = quality_.load(std::memory_order_acquire)
-            ? sa3::orch::Family::Medium : sa3::orch::Family::SmMusic;
-        // cfg.denoise is the FIXED base trajectory (GenConfig default); the UI
-        // "Amount" is the morph strength, not the base denoise, so don't override.
+        cfg.family  = sa3::orch::Family::Medium;
+        {
+            std::lock_guard<std::mutex> lk(ctrl_mutex_);
+            cfg.amount = amount_;
+            cfg.cfg_styled = cfg_styled_;
+            cfg.evolve = noise_drift_;
+            cfg.prompt = prompt_;
+        }
         const int L = loopLenSamples(cfg.seconds);
         const int loop_xfade = (int)(cfg.loop_xfade_s * kSampleRate);
         ring_ = std::make_unique<sa3::rt::AudioRing>(L, 2, 2048, loop_xfade);
@@ -226,11 +230,10 @@ void MorphEngine::loaderThreadMain(juce::MemoryBlock bytes, int peaks_n,
         // Apply any controls set before load completed.
         {
             std::lock_guard<std::mutex> lk(ctrl_mutex_);
-            generator_->set_morph_amount(denoise_);
-            generator_->set_style_intensity(source_blend_);
+            generator_->set_amount(amount_);
             generator_->set_cfg(cfg_styled_);
             generator_->set_shared_curve("velocity_scale", velocity_);
-            generator_->set_evolve(evolve_);
+            generator_->set_noise_drift(noise_drift_);
         }
 
         phase_.store(Phase::Running);
@@ -263,7 +266,29 @@ bool MorphEngine::requestStartLoop(CompletionFn completion) {
     if (loader_.joinable()) loader_.join();   // join the previous one-shot
     phase_.store(Phase::Loading);
     writeStatus("Loading...");
-    loader_ = std::thread(&MorphEngine::startLoopThreadMain, this, std::move(completion));
+    loader_ = std::thread(&MorphEngine::startLoopThreadMain, this, false,
+                          std::move(completion));
+    return true;
+}
+
+bool MorphEngine::requestStartFixedLoop(CompletionFn completion) {
+    bool expected = false;
+    if (!load_in_flight_.compare_exchange_strong(expected, true,
+                                                 std::memory_order_acq_rel)) {
+        return false;
+    }
+    if (loader_.joinable()) loader_.join();
+    phase_.store(Phase::Loading);
+    writeStatus("Loading...");
+    loader_ = std::thread(&MorphEngine::startLoopThreadMain, this, true,
+                          std::move(completion));
+    return true;
+}
+
+bool MorphEngine::requestNewNoise() {
+    if (!generator_ || phase_.load(std::memory_order_acquire) != Phase::Running)
+        return false;
+    generator_->new_noise();
     return true;
 }
 
@@ -290,7 +315,7 @@ bool MorphEngine::requestStopLoop(CompletionFn completion) {
     return true;
 }
 
-void MorphEngine::startLoopThreadMain(CompletionFn completion) {
+void MorphEngine::startLoopThreadMain(bool fixed, CompletionFn completion) {
     auto fail = [&](const juce::String& msg) {
         phase_.store(Phase::Error);
         writeStatus(msg);
@@ -303,7 +328,7 @@ void MorphEngine::startLoopThreadMain(CompletionFn completion) {
 
     try {
         // Tear down any existing generator/ring (joins its MLX thread) — a fresh
-        // drift chain always starts from a clean t2a render.
+        // generated mode always starts from a clean t2a render.
         playing_.store(false);
         if (generator_) { generator_->stop(); generator_.reset(); }
         ring_.reset();
@@ -314,16 +339,17 @@ void MorphEngine::startLoopThreadMain(CompletionFn completion) {
         loop_seconds = juce::jlimit(2.0, 30.0, loop_seconds);
 
         sa3::rt::GenConfig cfg;
-        cfg.drift   = true;
+        cfg.drift   = !fixed;
+        cfg.loop    = fixed;
         cfg.seconds = (float)loop_seconds;
         cfg.depth   = 1;
         cfg.steps   = juce::jlimit(2, 16, steps_.load(std::memory_order_acquire));
-        cfg.family  = quality_.load(std::memory_order_acquire)
-            ? sa3::orch::Family::Medium : sa3::orch::Family::SmMusic;
+        cfg.family  = sa3::orch::Family::Medium;
         cfg.drift_sigma = drift_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(ctrl_mutex_);
             cfg.prompt = prompt_;
+            cfg.cfg_styled = cfg_styled_;
         }
 
         const int L = loopLenSamples(cfg.seconds);
@@ -343,16 +369,16 @@ void MorphEngine::startLoopThreadMain(CompletionFn completion) {
             return;
         }
 
-        // Apply stored controls (drift mode ignores Amount/Intensity/Evolve).
+        // Apply stored controls. Fixed Loop setters mark one coalesced rerender.
         {
             std::lock_guard<std::mutex> lk(ctrl_mutex_);
             generator_->set_cfg(cfg_styled_);
             generator_->set_shared_curve("velocity_scale", velocity_);
         }
-        generator_->set_drift(drift_.load(std::memory_order_acquire));
+        if (!fixed) generator_->set_drift(drift_.load(std::memory_order_acquire));
 
         phase_.store(Phase::Running);
-        writeStatus("Looping");
+        writeStatus(fixed ? "Looping" : "Drifting");
         playing_.store(true);
         fade_in_remaining_ = kFadeSamples;
 
@@ -377,13 +403,10 @@ void MorphEngine::startPlayback() {
 void MorphEngine::stopPlayback() { playing_.store(false); }
 
 // ── live controls ────────────────────────────────────────────────────
-void MorphEngine::setDenoise(float v) {   // UI "Amount" -> morph original<->styled
-    { std::lock_guard<std::mutex> lk(ctrl_mutex_); denoise_ = v; }
-    if (generator_) generator_->set_morph_amount(v);
-}
-void MorphEngine::setSourceBlend(float v) {   // UI "Intensity" -> styled-target strength
-    { std::lock_guard<std::mutex> lk(ctrl_mutex_); source_blend_ = v; }
-    if (generator_) generator_->set_style_intensity(v);
+void MorphEngine::setAmount(float v) {
+    v = juce::jlimit(0.0f, 1.0f, v);
+    { std::lock_guard<std::mutex> lk(ctrl_mutex_); amount_ = v; }
+    if (generator_) generator_->set_amount(v);
 }
 void MorphEngine::setVelocity(float v) {
     { std::lock_guard<std::mutex> lk(ctrl_mutex_); velocity_ = v; }
@@ -401,9 +424,9 @@ bool MorphEngine::setSteps(int n) {
     const int prev = steps_.exchange(n, std::memory_order_acq_rel);
     return prev != n;   // changed -> caller reloads the source to apply
 }
-void MorphEngine::setEvolve(bool on) {
-    { std::lock_guard<std::mutex> lk(ctrl_mutex_); evolve_ = on; }
-    if (generator_) generator_->set_evolve(on);
+void MorphEngine::setNoiseMode(bool drift) {
+    { std::lock_guard<std::mutex> lk(ctrl_mutex_); noise_drift_ = drift; }
+    if (generator_) generator_->set_noise_drift(drift);
 }
 void MorphEngine::setPrompt(const std::string& text) {
     { std::lock_guard<std::mutex> lk(ctrl_mutex_); prompt_ = text; }
@@ -411,10 +434,6 @@ void MorphEngine::setPrompt(const std::string& text) {
 }
 void MorphEngine::setBending(int dim_idx, float value) {
     if (generator_) generator_->set_bending_scale(dim_idx, value);
-}
-bool MorphEngine::setQuality(bool on) {
-    const bool prev = quality_.exchange(on, std::memory_order_acq_rel);
-    return prev != on;   // changed -> caller reloads the source to apply
 }
 void MorphEngine::setDrift(float sigma) {
     sigma = juce::jlimit(0.0f, 1.0f, sigma);
@@ -441,8 +460,9 @@ MorphEngine::MorphState MorphEngine::getMorphState() const {
     const double phase = (ring_ && L > 0) ? (double)(ring_->pos() % L) / (double)L : 0.0;
     {
         std::lock_guard<std::mutex> lk(ctrl_mutex_);
-        s.denoise = denoise_; s.sourceBlend = source_blend_;
-        s.velocity = velocity_; s.evolve = evolve_;
+        s.amount = amount_;
+        s.velocity = velocity_;
+        s.noiseDrift = noise_drift_;
     }
     if (generator_) {
         auto gs = generator_->stats();

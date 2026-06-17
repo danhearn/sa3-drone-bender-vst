@@ -57,7 +57,8 @@ int main(int argc, char** argv) {
     mx::array init_latent = make({1, 256, T});
 
     auto dit_fwd = [&](const mx::array& x, const mx::array& t,
-                       const mx::array& c, const mx::array& g) {
+                       const mx::array& c, const mx::array& g,
+                       const std::optional<mx::array>&) {
         return dit_model(x, t, c, g);   // local_add_cond = nullopt
     };
 
@@ -77,7 +78,7 @@ int main(int argc, char** argv) {
             mx::array tc = mx::take(sigmas, i, 0);
             mx::array tn = mx::take(sigmas, i + 1, 0);
             mx::array t = tc * mx::ones({x.shape()[0]}, DT);
-            mx::array v = dit_fwd(x, t, cross_b, gcond_b);
+            mx::array v = dit_fwd(x, t, cross_b, gcond_b, std::nullopt);
             mx::array dt = mx::astype(mx::reshape(tn - tc, {-1, 1, 1}), DT);
             x = x + dt * v;
             mx::eval(x);

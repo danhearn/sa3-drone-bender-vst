@@ -9,7 +9,7 @@
 //     host's block at its sample rate, with fade-in/out (audio-thread safe via
 //     try-lock; plays silence rather than blocking).
 //   - Message-thread control API: load source (async), start/stop the morph,
-//     and live knobs (denoise / source-blend / velocity / evolve / prompt) that
+//     and live knobs (amount / velocity / noise mode / prompt) that
 //     forward to the StreamGenerator's lock-protected control state.
 //   - A lightweight loader thread handles the blocking source decode + model
 //     load + StreamGenerator startup so the message thread never blocks.
@@ -43,10 +43,9 @@ public:
         bool   playing   = false;
         double progress  = 0.0;    // 0..1 play cursor into the loop
         double loopSecs  = 0.0;
-        float  denoise   = 0.5f;
-        float  sourceBlend = 1.0f;
+        float  amount    = 0.5f;
         float  velocity  = 1.0f;
-        bool   evolve    = false;
+        bool   noiseDrift = false;
         double tickMs    = 0.0;
         double decodeMs  = 0.0;
         long   completions = 0;
@@ -75,6 +74,8 @@ public:
     // or { ok:false, error }. Returns false if a load/loop-(re)start is already
     // in flight.
     bool requestStartLoop(CompletionFn completion);
+    bool requestStartFixedLoop(CompletionFn completion);
+    bool requestNewNoise();
     // Tears down the generator/ring and returns to Idle. Async: completion
     // fires { ok:true }. Returns false if a load/loop-(re)start is in flight.
     bool requestStopLoop(CompletionFn completion);
@@ -93,15 +94,14 @@ public:
     std::vector<float> getLoopPeaks() const;
 
     // ── Live controls (message thread → generator) ───────────────────
-    void setDenoise(float v);       // "Amount": 0=original loop .. 1=styled target
-    void setSourceBlend(float v);   // "Intensity": how extreme the styled endpoint is
+    void setAmount(float v);        // direct img2img sigma; 0 bypasses diffusion
     void setVelocity(float v);      // "Motion": velocity_scale (1=neutral)
     void setCfg(float v);           // "CFG": prompt-guidance strength for the styled target
-    void setEvolve(bool on);
+    void setNoiseMode(bool drift);
     void setPrompt(const std::string& text);
 
-    // Contrastive bending dial (Quality/medium DiT only, layers 4-11; a no-op
-    // when isQuality()==false). dim_idx in [0,5): Harmonic Brightness, Melodic
+    // Contrastive bending dial (medium DiT, layers 4-11). dim_idx in [0,5):
+    // Harmonic Brightness, Melodic
     // Activity, Textural Density, Rhythmic Intensity, Register
     // (contraster_data_medium/dimensions.json order). value==1.0 is neutral.
     void setBending(int dim_idx, float value);
@@ -128,14 +128,6 @@ public:
     bool setSteps(int n);
     int steps() const { return steps_.load(std::memory_order_acquire); }
 
-    // Quality mode: medium DiT + SAME-L (stronger style transfer, ~6x slower per
-    // tick) vs Live: sm-music + SAME-S (fast). The model family is fixed when the
-    // generator is built, so this takes effect on the NEXT load — the editor
-    // reloads the current source after toggling. Returns true if the value
-    // changed (caller should reload to apply).
-    bool setQuality(bool on);
-    bool isQuality() const { return quality_.load(std::memory_order_acquire); }
-
     MorphState getMorphState() const;
 
     // ── AudioSource (audio thread) ───────────────────────────────────
@@ -145,7 +137,7 @@ public:
 
 private:
     void loaderThreadMain(juce::MemoryBlock bytes, int peaks_n, CompletionFn completion);
-    void startLoopThreadMain(CompletionFn completion);
+    void startLoopThreadMain(bool fixed, CompletionFn completion);
     static juce::AudioBuffer<float> decodeToStereo44k(const juce::MemoryBlock& bytes);
     static std::vector<float> extractPeaks(const juce::AudioBuffer<float>& buf, int n, int len = -1);
     std::string resolveModelsDir() const;
@@ -158,8 +150,6 @@ private:
     std::atomic<Phase> phase_{Phase::Idle};
     std::atomic<bool>  playing_{false};
     std::atomic<bool>  load_in_flight_{false};
-    std::atomic<bool>  quality_{true};      // default Quality(medium) — much stronger
-                                            // style transfer; false=Live(sm-music, fast)
     std::atomic<double> window_seconds_{10.0};  // morph the last N s of a dropped file
     std::atomic<int>    steps_{8};              // diffusion steps per window (next load)
                                                 // (<=0 = whole file); applied on load
@@ -177,8 +167,8 @@ private:
 
     // Live control mirror (so getMorphState can report knob values).
     mutable std::mutex ctrl_mutex_;
-    float denoise_ = 0.5f, source_blend_ = 0.6f, velocity_ = 1.0f, cfg_styled_ = 2.0f;
-    bool  evolve_ = false;
+    float amount_ = 0.5f, velocity_ = 1.0f, cfg_styled_ = 2.0f;
+    bool  noise_drift_ = false;
     std::string prompt_;   // mirrored so requestStartLoop() can seed a Style typed
                            // before the loop started (generator_ may not exist yet)
 

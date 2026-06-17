@@ -82,14 +82,15 @@
     <div class="col col-right">
     <!-- Morph controls -->
     <section class="controls" id="controls">
-      <!-- Engine: Morph (style-morph a dropped loop) vs Loop (self-generating
-           drift loop, no source needed). Switching tears down the current
-           engine; Loop builds a fresh drift generator on Start Loop. -->
+      <!-- Engine selector. Switching stops an active generated mode but never
+           starts a model load until the transport is pressed. -->
       <div class="row">
         <span class="lbl">Engine</span>
-        <button type="button" class="mode-toggle" id="engine-toggle"
-                title="Morph: style-morph a dropped loop. Loop: self-generating drift loop (no source needed).">Morph</button>
-        <div style="flex:1"></div>
+        <div class="engine-selector" id="engine-toggle" role="group" aria-label="Engine">
+          <button type="button" class="engine-option active" data-engine-mode="morph">Morph</button>
+          <button type="button" class="engine-option" data-engine-mode="drift">Drift</button>
+          <button type="button" class="engine-option" data-engine-mode="loop">Loop</button>
+        </div>
       </div>
 
       <!-- Style prompt: the live re-prompt field -->
@@ -118,21 +119,28 @@
         <div style="flex:1"></div>
       </div>
 
-      <!-- Amount = the main morph: 0 = original loop, 1 = fully styled -->
+      <!-- Morph Amount is direct diffusion sigma. -->
       <div class="row morph-only">
         <span class="lbl">Amount</span>
         <input type="range" id="denoise" min="0.00" max="1.00" step="0.01" value="0.50"
-               title="Morph between your original loop (0) and the styled version (1)" />
+               title="Direct diffusion amount. Zero plays the source reconstruction." />
         <span class="val" id="denoise-value">0.50</span>
       </div>
 
-      <!-- Intensity = how far the styled endpoint departs from the source.
-           Rebuilds the styled target on release (brief pause). -->
+      <!-- Drift Amount controls feedback re-noising; zero holds the last latent. -->
+      <div class="row drift-only" id="row-drift" hidden>
+        <span class="lbl">Amount</span>
+        <input type="range" id="drift" min="0.00" max="1.00" step="0.01" value="0.35"
+               title="How far each Drift render departs from the previous one. Zero holds." />
+        <span class="val" id="drift-value">0.35</span>
+      </div>
+
+      <!-- Morph seed behavior. -->
       <div class="row morph-only">
-        <span class="lbl">Intensity</span>
-        <input type="range" id="blend" min="0.00" max="1.00" step="0.01" value="0.60"
-               title="How extreme the styled version is (the Amount=1 endpoint). Recomputes on release." />
-        <span class="val" id="blend-value">0.60</span>
+        <span class="lbl">Noise</span>
+        <button type="button" class="mode-toggle" id="evolve-toggle"
+                title="Fixed reuses one seed; Drift advances the seed each generation">Fixed</button>
+        <div style="flex:1"></div>
       </div>
 
       <!-- CFG = prompt-guidance strength for the styled target. Rebuilds on release. -->
@@ -150,41 +158,6 @@
         <span class="val" id="velocity-value">1.00</span>
       </div>
 
-      <!-- Bars: drift loop length in 4/4 bars (uses BPM). Changing this restarts
-           the loop. Loop mode only. -->
-      <div class="row loop-only" id="row-bars" hidden>
-        <span class="lbl">Bars</span>
-        <input type="number" id="loop-bars" min="1" max="8" step="1" value="2"
-               title="Loop length in bars (4/4, uses BPM). Changing this restarts the loop." />
-        <div style="flex:1"></div>
-      </div>
-
-      <!-- Drift: how far each new render departs from the previous one
-           (re-noise amount). Live, no restart. Loop mode only. -->
-      <div class="row loop-only" id="row-drift" hidden>
-        <span class="lbl">Drift</span>
-        <input type="range" id="drift" min="0.05" max="0.60" step="0.01" value="0.35"
-               title="How far each new loop departs from the previous one (re-noise amount)." />
-        <span class="val" id="drift-value">0.35</span>
-      </div>
-
-      <!-- Evolve toggle -->
-      <div class="row morph-only">
-        <span class="lbl">Mode</span>
-        <button type="button" class="mode-toggle" id="evolve-toggle"
-                title="Fixed seed morphs one coherent loop; Evolve browses new variations">Coherent</button>
-        <div style="flex:1"></div>
-      </div>
-
-      <!-- Model quality toggle: Live (sm-music, fast) vs Quality (medium,
-           stronger style transfer but slower). Switching reloads the source. -->
-      <div class="row">
-        <span class="lbl">Model</span>
-        <button type="button" class="mode-toggle one-shot" id="quality-toggle"
-                title="Quality = larger model: much stronger style transfer, slower to respond. Live = fast small model.">Quality</button>
-        <div style="flex:1"></div>
-      </div>
-
       <!-- Window: morph only the last N seconds of a dropped file (an entire track
            loops on its recent window). Changing it reloads the source. -->
       <div class="row morph-only">
@@ -193,6 +166,14 @@
                title="Morph the last N seconds of a dropped file. Changing this reloads." />
         <div style="flex:1"></div>
         <span class="val">sec</span>
+      </div>
+
+      <!-- Generated-mode loop length in 4/4 bars. -->
+      <div class="row generated-only" id="row-bars" hidden>
+        <span class="lbl">Bars</span>
+        <input type="number" id="loop-bars" min="1" max="8" step="1" value="2"
+               title="Loop length in bars (4/4, uses BPM). Changing this restarts the active generator." />
+        <div style="flex:1"></div>
       </div>
 
       <!-- Steps: diffusion steps per window. Fewer = faster render (linear), rougher;
@@ -204,10 +185,11 @@
         <span class="val" id="steps-value">8</span>
       </div>
 
-      <!-- Restart Loop: re-runs requestStartLoop() — a fresh t2a-rooted drift
-           chain with the current Style/Bars/BPM. Loop mode only. -->
-      <button type="button" class="mode-toggle one-shot loop-only" id="restart-loop" hidden
-              title="Restart the drift chain from a fresh text-to-audio render (current Style/Bars/BPM).">Restart Loop</button>
+      <button type="button" class="mode-toggle one-shot drift-only" id="restart-loop" hidden
+              title="Restart Drift from a fresh text-to-audio render.">Restart Drift</button>
+
+      <button type="button" class="mode-toggle one-shot fixed-loop-only" id="new-noise" hidden
+              title="Advance the fixed noise seed and render again.">New Noise</button>
 
       <button type="button" class="gen" id="play" disabled>
         <span class="gen-label" id="play-label">Play</span>
@@ -221,7 +203,7 @@
         <kbd>Space</kbd> play/stop · a track plays through, morphing a sliding <b>Window</b> · type a Style + ride <b>Amount</b> (original → styled)
       </span>
       <button type="button" class="mode-toggle" id="reset"
-              title="Reset Amount / Intensity / CFG / Motion / Mode to defaults">Reset</button>
+              title="Reset Amount / CFG / Motion / Noise to defaults">Reset</button>
     </footer>
   </div>
 

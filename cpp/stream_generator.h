@@ -34,6 +34,7 @@
 #include "audio_ring.h"
 #include "sa3_orchestrator.h"
 #include "stream.h"
+#include "stream_generator_logic.h"
 #include "stream_ode.h"
 
 namespace sa3 {
@@ -51,21 +52,25 @@ struct GenConfig {
     float    seconds      = 8.0f;
     int      steps        = 8;
     int      depth        = 2;
+    float    amount       = 0.5f;    // Morph img2img sigma, direct in [0,1]
     float    denoise      = 0.3f;    // (unused) legacy base sigma; Amount->sigma now maps
                                      // the img2img init directly (see sigma_for_amount).
-    float    scan_denoise = 0.85f;   // (unused) legacy playthrough sigma; superseded by
-                                     // sigma_for_amount(Amount, Intensity).
+    float    scan_denoise = 0.85f;   // unused legacy playthrough sigma
     std::string prompt;
     uint64_t seed_base    = 1000;
     float    margin_s     = 0.0f;    // interior-windowing margin per side (0 = cyclic decode)
     float    loop_xfade_s = 0.15f;   // tail->head fold for the interior seam
-    bool     evolve       = false;   // false = fixed seed (coherent morph)
+    bool     evolve       = false;   // false = fixed seed; true = advance each morph
     // Drift/feedback loop mode (self-generating, no source audio needed): each
     // render's finished latent becomes the next render's a2a source_latent at
     // sigma=drift_sigma; the very first render is t2a (no source_latent, sigma=1).
     // Mutually exclusive with scanning_ (computed false in setup() when drift).
     bool     drift        = false;
     float    drift_sigma  = 0.35f;
+    // Fixed-noise text-to-audio loop mode. No source or feedback latent: each
+    // dirty render starts from seed_base (or the seed selected by New Noise).
+    // Mutually exclusive with drift.
+    bool     loop         = false;
     float    mse_skip     = 5e-4f;   // skip decode when consecutive latents barely move
     bool     cyclic       = true;    // seamless-loop decode (wrap-around context)
     // Classifier-free guidance strength applied WHEN a non-empty style prompt is
@@ -110,13 +115,12 @@ public:
     const std::string& last_error() const { return last_error_; }
 
     // Control API (any thread).
-    void set_morph_amount(float v);     // Amount: 0=original loop, 1=styled target
-    void set_style_intensity(float v);  // Character: how far the styled endpoint departs
+    void set_amount(float v);           // Amount: direct img2img sigma in [0,1]
     void set_cfg(float v);              // CFG strength used to build the styled target
     void set_shared_curve(const std::string& name, float value);   // velocity_scale
     void clear_shared_curve(const std::string& name);
     void set_prompt(const std::string& text);
-    void set_evolve(bool on);
+    void set_noise_drift(bool on);
 
     // Contrastive bending dial (medium/"Quality" DiT only, layers 4-11; a no-op
     // for the Live/sm-music family). dim_idx in [0,5), order matches
@@ -129,6 +133,10 @@ public:
     // (a2a init sigma for renders after the first). Clamped to [0,1]. Live, no
     // reload. No-op outside drift mode.
     void set_drift(float sigma);
+
+    // Fixed Loop mode: advance the fixed noise seed and request one rerender.
+    // Multiple changes while a render is active coalesce into one follow-up.
+    void new_noise();
 
     // Peaks (mono, downsampled to kLoopPeaksN) of the most recently completed
     // drift render, for a live waveform display. Empty outside drift mode / before
@@ -146,6 +154,7 @@ private:
     void static_tick();                     // one iteration: looping morph (source <= one window)
     void scan_tick();                       // one iteration: forward-streaming playthrough
     void drift_tick();                      // one iteration: self-generating drift/feedback loop
+    void loop_tick();                       // one iteration: fixed-noise text-to-audio loop
     bool apply_scan_controls();             // re-encode prompt + velocity; true if prompt changed
     // Submit one clean windowed img2img (init-mix source to sigma, then text trajectory).
     void submit_window(const mx::array& source, float sigma);
@@ -153,6 +162,7 @@ private:
     std::vector<std::vector<float>> decode_window(const mx::array& lat, int off_frames, int win_frames);
     void submit_morph();                    // short-loop: clean img2img of the loop at sigma(Amount)
     void submit_drift();                    // drift loop: t2a (first) or a2a-from-prev (sigma=drift)
+    void submit_loop();                     // fixed Loop: t2a from the selected seed
     void apply_shared_curves();
     void apply_pending_bending();           // forward pending set_bending_scale() calls to pipe_
     std::vector<std::vector<float>> decode_crop(const mx::array& lat);
@@ -169,8 +179,8 @@ private:
 
     // Control state (guarded by ctrl_mutex_).
     mutable std::mutex ctrl_mutex_;
-    float morph_amount_   = 0.5f;           // Amount (0..1): img2img sigma = original->styled
-    float style_intensity_ = 0.6f;          // Intensity (0..1): caps Amount=1's sigma (departure)
+    float morph_amount_   = 0.5f;           // Amount (0..1): direct img2img sigma
+    bool amount_changed_ = false;
     float cfg_styled_     = 4.0f;           // CFG strength (text guidance) when a prompt is set
     std::optional<float> velocity_scale_;   // nullopt = inactive (Motion)
     std::array<std::optional<float>, 5> pending_bending_;  // set_bending_scale() staging
@@ -206,6 +216,7 @@ private:
     std::optional<mx::array> neg_cross_;    // null (empty-prompt) conditioning for CFG
     std::optional<mx::array> secs_e_;
     std::optional<mx::array> last_latent_;   // static-loop mode: last finished latent
+    bool morph_zero_active_ = false;
     bool prompt_active_ = false;            // non-empty style prompt -> enable CFG
     // Set by apply_pending_bending() when a bending scale actually changed; makes
     // static_tick() decode the next finished latent even if its MSE vs last_latent_
@@ -217,6 +228,10 @@ private:
     // render's a2a source_latent (sigma=drift_sigma_). nullopt before the first
     // render completes (forces t2a).
     std::optional<mx::array> drift_prev_latent_;
+
+    // Fixed Loop mode. Accessed under ctrl_mutex_. Setters only mark dirty;
+    // loop_tick owns the single active request and consumes dirty on submit.
+    logic::DirtyRenderGate loop_gate_;
 
     // Peaks of the most recently decoded drift render (see get_loop_peaks()).
     // Guarded by ctrl_mutex_.

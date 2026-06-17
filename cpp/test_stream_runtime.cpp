@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     const int L = loop_T * orch::SAMPLES_PER_LATENT;
 
     rt::GenConfig cfg;
+    cfg.family = orch::Family::Medium;
     cfg.seconds = loop_seconds;
     cfg.depth = depth;
     cfg.steps = 8;
@@ -91,9 +92,9 @@ int main(int argc, char** argv) {
                 peak = std::max(peak, (double)std::fabs(v));
             }
         // Exercise live controls mid-run.
-        if (i == nblocks / 4)  gen.set_style_intensity(0.2f);
-        if (i == nblocks / 2)  gen.set_morph_amount(0.7f);
-        if (i == 3 * nblocks / 4) gen.set_morph_amount(1.0f);
+        if (i == nblocks / 4)  gen.set_amount(0.2f);
+        if (i == nblocks / 2)  gen.set_amount(0.7f);
+        if (i == 3 * nblocks / 4) gen.set_amount(1.0f);
         std::this_thread::sleep_until(next);
     }
 

@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
     rt::AudioRing ring(L, 2, 2048, loop_xfade);
     rt::StreamGenerator gen(ring, models_dir, source, cfg);
     if (!prompt.empty()) gen.set_prompt(prompt);
-    gen.set_morph_amount(amount);
+    gen.set_amount(amount);
     gen.set_cfg(cfgv);
 
     std::printf("=== scan structure test ===\n");

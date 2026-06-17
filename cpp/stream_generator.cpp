@@ -19,10 +19,6 @@ namespace rt {
 
 static constexpr int CYCLIC_PAD = 8;   // latent frames of wrap-around context
 
-// Amount -> img2img init sigma (defined after the class methods; forward-declared so
-// setup()/submit_morph() can use it).
-static float sigma_for_amount(float amount, float intensity);
-
 // ── length plan: gen = loop + 2*margin, all even for SAME-S ──────────
 static void plan_lengths(float seconds, float margin_s, int& gen_T,
                          int& margin_T, int& loop_T) {
@@ -93,8 +89,10 @@ static std::vector<float> compute_peaks(const std::vector<std::vector<float>>& a
 StreamGenerator::StreamGenerator(AudioRing& ring, std::string models_dir,
                                  std::vector<std::vector<float>> source, GenConfig cfg)
     : ring_(ring), models_dir_(std::move(models_dir)), src_(std::move(source)),
-      cfg_(cfg), cfg_styled_(cfg.cfg_styled), evolve_(cfg.evolve),
-      drift_sigma_(cfg.drift_sigma), seed_(cfg.seed_base) {}
+      cfg_(cfg), morph_amount_(logic::amount_to_sigma(cfg.amount)),
+      cfg_styled_(cfg.cfg_styled), evolve_(cfg.evolve),
+      drift_sigma_(cfg.drift_sigma), seed_(cfg.seed_base),
+      loop_gate_(cfg.seed_base) {}
 
 StreamGenerator::~StreamGenerator() { stop(); }
 
@@ -119,39 +117,52 @@ bool StreamGenerator::wait_ready(double timeout_s) {
 }
 
 // ── control API ──────────────────────────────────────────────────────
-void StreamGenerator::set_morph_amount(float v) {
-    std::lock_guard<std::mutex> lk(ctrl_mutex_); morph_amount_ = v;
-}
-void StreamGenerator::set_style_intensity(float v) {
-    // Intensity caps Amount=1's sigma; applied to the NEXT submitted window.
-    std::lock_guard<std::mutex> lk(ctrl_mutex_); style_intensity_ = v;
+void StreamGenerator::set_amount(float v) {
+    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+    const float amount = logic::amount_to_sigma(v);
+    amount_changed_ = amount_changed_ || amount != morph_amount_;
+    morph_amount_ = amount;
 }
 void StreamGenerator::set_cfg(float v) {
-    // CFG applied to the NEXT submitted window.
-    std::lock_guard<std::mutex> lk(ctrl_mutex_); cfg_styled_ = v;
+    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+    cfg_styled_ = v;
+    if (cfg_.loop) loop_gate_.mark_dirty();
 }
 void StreamGenerator::set_shared_curve(const std::string& name, float value) {
     std::lock_guard<std::mutex> lk(ctrl_mutex_);
-    if (name == "velocity_scale") velocity_scale_ = value;
+    if (name == "velocity_scale") {
+        velocity_scale_ = value;
+        if (cfg_.loop) loop_gate_.mark_dirty();
+    }
 }
 void StreamGenerator::clear_shared_curve(const std::string& name) {
     std::lock_guard<std::mutex> lk(ctrl_mutex_);
-    if (name == "velocity_scale") velocity_scale_.reset();
+    if (name == "velocity_scale") {
+        velocity_scale_.reset();
+        if (cfg_.loop) loop_gate_.mark_dirty();
+    }
 }
 void StreamGenerator::set_prompt(const std::string& text) {
-    std::lock_guard<std::mutex> lk(ctrl_mutex_); new_prompt_ = text;
+    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+    new_prompt_ = text;
+    if (cfg_.loop) loop_gate_.mark_dirty();
 }
-void StreamGenerator::set_evolve(bool on) {
+void StreamGenerator::set_noise_drift(bool on) {
     std::lock_guard<std::mutex> lk(ctrl_mutex_); evolve_ = on;
 }
 void StreamGenerator::set_bending_scale(int dim_idx, float value) {
     if (dim_idx < 0 || dim_idx >= 5) return;
     std::lock_guard<std::mutex> lk(ctrl_mutex_);
     pending_bending_[static_cast<size_t>(dim_idx)] = value;
+    if (cfg_.loop) loop_gate_.mark_dirty();
 }
 void StreamGenerator::set_drift(float sigma) {
     std::lock_guard<std::mutex> lk(ctrl_mutex_);
     drift_sigma_ = std::clamp(sigma, 0.0f, 1.0f);
+}
+void StreamGenerator::new_noise() {
+    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+    if (cfg_.loop) loop_gate_.new_noise();
 }
 std::vector<float> StreamGenerator::get_loop_peaks() const {
     std::lock_guard<std::mutex> lk(ctrl_mutex_);
@@ -165,7 +176,7 @@ GenStats StreamGenerator::stats() const {
 void StreamGenerator::setup() {
     const int src_n0 = src_.empty() ? 0 : (int)src_[0].size();
     int margin_T, loop_T;
-    if (cfg_.drift) {
+    if (cfg_.drift || cfg_.loop) {
         // Self-generating drift loop: no source audio and no interior margins — the
         // entire generated latent IS the loop (cyclic-decoded for a seamless wrap).
         scanning_ = false;
@@ -204,7 +215,7 @@ void StreamGenerator::setup() {
     last_boundary_pos_ = 0;
     // sets init_latents_ (static loop); scan re-encodes per chunk. Drift has no
     // source audio — its first render is t2a (no init_latents_ needed).
-    if (!cfg_.drift) encode_window(0);
+    if (!cfg_.drift && !cfg_.loop) encode_window(0);
 
     // Conditioner: condition on the TRUE generated duration (so SA3's intro/outro
     // lands in the cropped margins).
@@ -246,8 +257,8 @@ void StreamGenerator::setup() {
         dit_fwd_, gen_T_, cfg_.steps, cfg_.depth, cfg_.dtype);
 
     // Warm up window 0 so the first audio isn't a cold start.
-    float A, intensity;
-    { std::lock_guard<std::mutex> lk(ctrl_mutex_); A = morph_amount_; intensity = style_intensity_; }
+    float A;
+    { std::lock_guard<std::mutex> lk(ctrl_mutex_); A = morph_amount_; }
     if (cfg_.drift) {
         // First render is t2a: drift_prev_latent_ is unset, so submit_drift() uses
         // sigma=1 (pure noise, full trajectory) with no source_latent.
@@ -266,22 +277,52 @@ void StreamGenerator::setup() {
                 break;
             }
         }
+    } else if (cfg_.loop) {
+        submit_loop();
+        for (int i = 0; i < cfg_.steps + cfg_.depth + 2; ++i) {
+            auto lat = pipe_->tick();
+            if (lat.has_value()) {
+                auto audio = decode_crop(*lat);
+                normalize_peak(audio, 0.97f);
+                ring_.write_loop(audio);
+                {
+                    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+                    loop_peaks_ = compute_peaks(audio, kLoopPeaksN);
+                    loop_gate_.complete();
+                }
+                break;
+            }
+        }
     } else if (scanning_) {
         // Playthrough: window 0 is a clean img2img of source[0:] at sigma(Amount).
         apply_scan_controls();                       // re-encode prompt (if set) + velocity
         mx::array src0 = encode_window_latent(0 - crop_start_);   // interior starts at source 0
-        submit_window(src0, sigma_for_amount(A, intensity));
-        for (int i = 0; i < cfg_.steps + cfg_.depth + 2; ++i) {
-            auto lat = pipe_->tick();
-            if (lat.has_value()) { cur_latent_ = *lat; break; }
+        if (logic::should_submit_morph(A)) {
+            submit_window(src0, logic::amount_to_sigma(A));
+            for (int i = 0; i < cfg_.steps + cfg_.depth + 2; ++i) {
+                auto lat = pipe_->tick();
+                if (lat.has_value()) { cur_latent_ = *lat; break; }
+            }
+        } else {
+            cur_latent_ = src0;
         }
         if (cur_latent_.has_value()) ring_.write_loop(decode_crop(*cur_latent_));  // initial fill
         // window 1 is built one-ahead by scan_tick's look-ahead (next_pending_ false).
     } else {
-        submit_morph();
-        for (int i = 0; i < cfg_.steps + cfg_.depth + 2; ++i) {
-            auto lat = pipe_->tick();
-            if (lat.has_value()) { last_latent_ = *lat; ring_.write_loop(decode_crop(*lat)); break; }
+        if (logic::should_submit_morph(A)) {
+            submit_morph();
+            for (int i = 0; i < cfg_.steps + cfg_.depth + 2; ++i) {
+                auto lat = pipe_->tick();
+                if (lat.has_value()) {
+                    last_latent_ = *lat;
+                    ring_.write_loop(decode_crop(*lat));
+                    break;
+                }
+            }
+        } else {
+            last_latent_ = *init_latents_;
+            morph_zero_active_ = true;
+            ring_.write_loop(decode_crop(*init_latents_));
         }
     }
     ready_.store(true);
@@ -365,22 +406,22 @@ void StreamGenerator::encode_window(long start) {
 }
 
 void StreamGenerator::submit_morph() {
-    float amount, intensity, vs; bool has_vs; bool evolve;
+    float amount, vs; bool has_vs; bool evolve;
     {
         std::lock_guard<std::mutex> lk(ctrl_mutex_);
         amount = morph_amount_;
-        intensity = style_intensity_;
         has_vs = velocity_scale_.has_value(); vs = has_vs ? *velocity_scale_ : 1.0f;
         evolve = evolve_;
     }
-    if (evolve) seed_ += 1;
-    const uint64_t seed = evolve ? seed_ : cfg_.seed_base;
+    if (!logic::should_submit_morph(amount)) return;
+    const uint64_t seed = logic::morph_seed(evolve, cfg_.seed_base, seed_);
 
     // Short-loop morph = clean img2img of the loop at sigma(Amount): Amount=0 ~ the
     // original loop, Amount=1 ~ strongly styled toward the prompt. Same coherent path
     // as the playthrough (no x0-target lerp / no sde source-blend — SA3 can't re-cohere
     // those). Steady controls -> identical latent -> MSE-skip keeps the loop coherent.
-    stream::SlotRequest req{*cross_, *gcond_, seed, sigma_for_amount(amount, intensity), *init_latents_};
+    stream::SlotRequest req{
+        *cross_, *gcond_, seed, logic::amount_to_sigma(amount), *init_latents_};
     if (has_vs) req.velocity_scale = stream::CurveValue{vs};      // Motion (per-step v-scale, coherent)
     if (prompt_active_ && neg_cross_.has_value()) {
         req.cfg = cfg_styled_;
@@ -409,6 +450,30 @@ void StreamGenerator::submit_drift() {
     if (has_vs) req.velocity_scale = stream::CurveValue{vs};
     if (prompt_active_ && neg_cross_.has_value()) {
         req.cfg = cfg_styled_;
+        req.apg = cfg_.apg;
+        req.rcfg_mode = "full";
+        req.neg_cross_attn = *neg_cross_;
+    }
+    pipe_->submit(req);
+}
+
+void StreamGenerator::submit_loop() {
+    uint64_t seed = 0;
+    float vs = 1.0f;
+    float cfg = 1.0f;
+    bool has_vs = false;
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mutex_);
+        if (!loop_gate_.begin(seed)) return;
+        has_vs = velocity_scale_.has_value();
+        if (has_vs) vs = *velocity_scale_;
+        cfg = cfg_styled_;
+    }
+
+    stream::SlotRequest req{*cross_, *gcond_, seed, 1.0f, std::nullopt};
+    if (has_vs) req.velocity_scale = stream::CurveValue{vs};
+    if (prompt_active_ && neg_cross_.has_value()) {
+        req.cfg = cfg;
         req.apg = cfg_.apg;
         req.rcfg_mode = "full";
         req.neg_cross_attn = *neg_cross_;
@@ -474,7 +539,8 @@ void StreamGenerator::run() {
     try {
         setup();
         while (running_.load()) {
-            if      (cfg_.drift) drift_tick();
+            if      (cfg_.loop)  loop_tick();
+            else if (cfg_.drift) drift_tick();
             else if (scanning_)  scan_tick();
             else                 static_tick();
         }
@@ -491,6 +557,22 @@ void StreamGenerator::run() {
 // the banked-target morph (Amount = x0_target_strength).
 void StreamGenerator::static_tick() {
     apply_shared_curves();
+    float amount;
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mutex_);
+        amount = morph_amount_;
+    }
+    if (!logic::should_submit_morph(amount)) {
+        pipe_->clear();
+        if (!morph_zero_active_) {
+            last_latent_ = *init_latents_;
+            ring_.write_loop(decode_crop(*init_latents_));
+            morph_zero_active_ = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
+    }
+    morph_zero_active_ = false;
     while (pipe_->num_active() + pipe_->queue_size() < pipe_->depth()) submit_morph();
 
     auto t0 = std::chrono::steady_clock::now();
@@ -536,7 +618,19 @@ void StreamGenerator::static_tick() {
 // render is meaningfully new (no MSE-skip).
 void StreamGenerator::drift_tick() {
     apply_shared_curves();
-    while (pipe_->num_active() + pipe_->queue_size() < pipe_->depth()) submit_drift();
+    float amount;
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mutex_);
+        amount = drift_sigma_;
+    }
+    while (pipe_->num_active() + pipe_->queue_size() < pipe_->depth()
+           && logic::should_submit_drift(drift_prev_latent_.has_value(), amount)) {
+        submit_drift();
+    }
+    if (pipe_->num_active() + pipe_->queue_size() == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
+    }
 
     auto t0 = std::chrono::steady_clock::now();
     auto lat = pipe_->tick();
@@ -572,41 +666,71 @@ void StreamGenerator::drift_tick() {
     }
 }
 
+void StreamGenerator::loop_tick() {
+    bool active;
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mutex_);
+        active = loop_gate_.active();
+    }
+    if (!active) apply_shared_curves();
+    submit_loop();
+
+    if (pipe_->num_active() + pipe_->queue_size() == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto lat = pipe_->tick();
+    const double tick_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    double dec_ms = 0.0;
+    std::vector<float> peaks;
+    if (lat.has_value()) {
+        auto t1 = std::chrono::steady_clock::now();
+        auto audio = decode_crop(*lat);
+        normalize_peak(audio, 0.97f);
+        ring_.write_loop(audio);
+        peaks = compute_peaks(audio, kLoopPeaksN);
+        dec_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t1).count();
+    }
+
+    std::lock_guard<std::mutex> lk(ctrl_mutex_);
+    stats_.ticks += 1;
+    stats_.tick_ms = tick_ms;
+    stats_.full_samples = 0;
+    if (lat.has_value()) {
+        loop_gate_.complete();
+        loop_peaks_ = std::move(peaks);
+        stats_.completions += 1;
+        stats_.decodes += 1;
+        stats_.decode_ms = dec_ms;
+    }
+}
+
 // ── forward-streaming playthrough: streaming img2img ─────────────────
-// Each window is a clean img2img generation at sigma(Amount); Amount/Style/Intensity
+// Each window is a clean img2img generation at sigma(Amount); Amount/Style
 // are baked per-window at submit (per-window latency). Motion (velocity) is a 1-tick
 // per-step v-scale and stays a shared curve here.
 // Returns true if a new prompt was applied this tick (so scan_tick can rebuild the
 // already-committed next window instead of waiting a whole extra window for it).
 bool StreamGenerator::apply_scan_controls() {
-    bool has_vs; float vs; std::optional<std::string> np;
+    bool has_vs, amount_changed; float vs; std::optional<std::string> np;
     {
         std::lock_guard<std::mutex> lk(ctrl_mutex_);
         has_vs = velocity_scale_.has_value(); vs = has_vs ? *velocity_scale_ : 1.0f;
         np = new_prompt_; new_prompt_.reset();
+        amount_changed = amount_changed_;
+        amount_changed_ = false;
     }
     // A Style change re-encodes the prompt; subsequently-built windows pick it up.
     if (np.has_value()) encode_prompt(*np);
     if (has_vs) pipe_->set_shared_curve("velocity_scale", stream::CurveValue{vs});
     else        pipe_->clear_shared_curve("velocity_scale");
     apply_pending_bending();
-    return np.has_value();
-}
-
-// Amount -> img2img init sigma (sigma_max), the ONLY structure-vs-style knob SA3
-// supports coherently. The init is mixed ONCE (source*(1-sigma)+noise*sigma) and the
-// trajectory is a clean text-conditioned generation; SA3's DiT has no source input to
-// re-anchor to mid-trajectory (unlike ACE-Step/DEMON), so per-frame latent source-
-// blends produce off-manifold garbage (the "frequency sweep") — img2img does not.
-//   Amount=0 -> small sigma ~ source reconstruction (the "original");
-//   Amount=1 -> large sigma ~ strongly regenerated toward the Style prompt.
-// Intensity caps how far Amount=1 departs (sigma ceiling): subtle..wild.
-static float sigma_for_amount(float amount, float intensity) {
-    amount    = std::max(0.0f, std::min(1.0f, amount));
-    intensity = std::max(0.0f, std::min(1.0f, intensity));
-    const float sig_min = 0.08f;
-    const float sig_max = 0.55f + 0.40f * intensity;   // 0.55 (subtle) .. 0.95 (wild)
-    return sig_min + (sig_max - sig_min) * amount;
+    return np.has_value() || amount_changed;
 }
 
 // Submit ONE clean windowed img2img generation: init-mix the source window to `sigma`,
@@ -683,8 +807,8 @@ void StreamGenerator::scan_tick() {
     const long xfade_dur = (long)(0.6 * orch::SAMPLE_RATE);
     const long ph = ring_.total_read();
     const long base = last_boundary_pos_;
-    float A, intensity;
-    { std::lock_guard<std::mutex> lk(ctrl_mutex_); A = morph_amount_; intensity = style_intensity_; }
+    float A;
+    { std::lock_guard<std::mutex> lk(ctrl_mutex_); A = morph_amount_; }
 
     // LOOK-AHEAD: generate the NEXT window's img2img one chunk ahead. Its generation
     // window starts a leading margin BEFORE its interior (so SA3's intro fade lands in
@@ -697,9 +821,14 @@ void StreamGenerator::scan_tick() {
         next_base_ = base + hop;
         mx::array nsrc = encode_window_latent(ns - crop_start_);
         pipe_->clear();
-        submit_window(nsrc, sigma_for_amount(A, intensity));
-        next_latent_.reset();
-        next_pending_ = true;
+        if (logic::should_submit_morph(A)) {
+            submit_window(nsrc, logic::amount_to_sigma(A));
+            next_latent_.reset();
+            next_pending_ = true;
+        } else {
+            next_latent_ = nsrc;
+            next_pending_ = true;
+        }
         xfade_start_ = -1;
     }
 

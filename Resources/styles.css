@@ -8,9 +8,9 @@
   --bg:         oklch(0.175 0.005 60);
   --bg-2:       oklch(0.21  0.005 60);   /* dropdown menu surface */
   --fg:         oklch(0.96  0.005 60);
-  --muted:      oklch(0.56  0.006 60);
-  --faint:      oklch(0.36  0.006 60);
-  --hair:       oklch(0.30  0.006 60 / 0.55);
+  --muted:      oklch(0.74  0.006 60);
+  --faint:      oklch(0.66  0.006 60);
+  --hair:       oklch(0.48  0.006 60);
   --accent:     oklch(0.84  0.05  60);
   --accent-dim: oklch(0.84  0.05  60 / 0.5);
   --accent-tint:oklch(0.84  0.05  60 / 0.04);
@@ -104,7 +104,7 @@ body {
 .drophint { font-size: 12px; color: var(--muted); }
 .drophint b { color: var(--fg); font-weight: 500; }
 .formats {
-  font-size: 10.5px; color: var(--faint);
+  font-size: 11px; color: var(--faint);
   letter-spacing: 0.02em;
 }
 
@@ -145,6 +145,31 @@ body {
   color: var(--accent);
   text-decoration-color: var(--accent-dim);
 }
+.engine-selector {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border: 1px solid var(--hair);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.engine-option {
+  min-height: 26px;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--hair);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.engine-option:last-child { border-right: 0; }
+.engine-option:hover { color: var(--fg); background: oklch(1 0 0 / 0.04); }
+.engine-option.active {
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
 .srcwave { width: 100%; color: var(--fg); }
 .srcrow {
   display: flex; align-items: center; gap: 12px; width: 100%;
@@ -184,7 +209,7 @@ body {
 .row-play.playing .pause-ico { display: block; }
 .srctime {
   font-variant-numeric: tabular-nums; color: var(--faint);
-  font-size: 10px; min-width: 32px; text-align: right;
+  font-size: 11px; min-width: 32px; text-align: right;
 }
 
 /* ── Controls ─────────────────────────────────────────────────────── */
@@ -232,7 +257,7 @@ body {
 }
 .preset .field .preset-label { white-space: nowrap; }
 .preset .field .sub { color: var(--muted); font-size: 11px; }
-.preset .field .car { margin-left: auto; color: var(--faint); font-size: 10px; }
+.preset .field .car { margin-left: auto; color: var(--faint); font-size: 11px; }
 
 .menu {
   position: absolute; left: -8px; right: -8px; top: 100%;
@@ -264,6 +289,12 @@ input[type="number"] {
 }
 input[type="text"]:focus,
 input[type="number"]:focus { border-color: var(--fg); }
+input:disabled,
+button:disabled {
+  color: var(--faint);
+  border-color: var(--hair);
+  opacity: 1;
+}
 input[type="number"] { width: 56px; font-variant-numeric: tabular-nums; }
 input[type="text"]   { flex: 1; min-width: 100px; }
 ::placeholder { color: var(--faint); opacity: 1; }
@@ -284,12 +315,12 @@ input[type="range"] {
   background: transparent; height: 16px; margin: 0;
 }
 input[type="range"]::-webkit-slider-runnable-track {
-  height: 1px; background: var(--hair);
+  height: 2px; background: var(--hair);
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
   width: 9px; height: 9px; border-radius: 50%;
-  background: var(--fg); margin-top: -4px; cursor: pointer;
+  background: var(--fg); margin-top: -3.5px; cursor: pointer;
   border: none;
 }
 
@@ -342,7 +373,7 @@ input[type="range"]::-webkit-slider-thumb {
   letter-spacing: 0.01em;
 }
 .res-head .meta {
-  font-size: 10px; color: var(--muted);
+  font-size: 11px; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -410,7 +441,7 @@ input[type="range"]::-webkit-slider-thumb {
 .slot.empty .row-grip { display: none; }
 
 .slot .idx {
-  font-size: 10px; color: var(--faint);
+  font-size: 11px; color: var(--faint);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.08em;
 }
@@ -425,7 +456,7 @@ input[type="range"]::-webkit-slider-thumb {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .dur {
-  font-size: 10px; color: var(--muted);
+  font-size: 11px; color: var(--muted);
   font-variant-numeric: tabular-nums; text-align: right;
 }
 .row-play {
@@ -473,7 +504,7 @@ input[type="range"]::-webkit-slider-thumb {
   position: absolute;
   right: 32px;
   bottom: 9px;
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: 0.04em;
   color: var(--accent);
   background: var(--bg);
@@ -508,12 +539,12 @@ input[type="range"]::-webkit-slider-thumb {
 /* Keyboard hint — sits in the bottom-right of the footer. */
 .kbd-hint {
   color: var(--faint);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: 0.01em;
 }
 .kbd-hint kbd {
   font-family: 'JetBrains Mono', ui-monospace, SF Mono, monospace;
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 5px;
   border: 1px solid var(--hair);
   border-radius: 3px;
@@ -549,7 +580,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .bend-head { display: flex; justify-content: space-between; align-items: baseline; }
 .bend-readout {
-  font-size: 10px; color: var(--faint);
+  font-size: 11px; color: var(--faint);
   font-variant-numeric: tabular-nums; letter-spacing: 0.01em;
   text-align: right;
 }
@@ -564,7 +595,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .bend-corner {
   position: absolute;
-  font-size: 9px; color: var(--faint);
+  font-size: 11px; color: var(--faint);
   letter-spacing: 0.04em;
   padding: 4px;
   pointer-events: none;
@@ -595,11 +626,11 @@ input[type="range"]::-webkit-slider-thumb {
   align-items: center; gap: 6px;
 }
 .bend-corners-row.bend-corners-head {
-  font-size: 9px; color: var(--faint); letter-spacing: 0.04em;
+  font-size: 11px; color: var(--faint); letter-spacing: 0.04em;
   text-align: center;
 }
 .bend-corners-lbl {
-  font-size: 10px; color: var(--faint);
+  font-size: 11px; color: var(--faint);
 }
 .bend-corners-row input[type="number"] {
   width: 100%; text-align: center; font-size: 11px;

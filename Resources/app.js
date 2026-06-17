@@ -37,20 +37,20 @@ const setUiState     = getNativeFunction("setUiState");
 const loadSource     = getNativeFunction("loadSource");
 const startMorph     = getNativeFunction("startMorph");
 const stopMorph      = getNativeFunction("stopMorph");
-const setDenoise     = getNativeFunction("setDenoise");
-const setSourceBlend = getNativeFunction("setSourceBlend");
+const setAmount      = getNativeFunction("setAmount");
 const setVelocity    = getNativeFunction("setVelocity");
 const setCfg         = getNativeFunction("setCfg");
-const setEvolve      = getNativeFunction("setEvolve");
+const setNoiseMode   = getNativeFunction("setNoiseMode");
 const setPrompt      = getNativeFunction("setPrompt");
-const setQuality     = getNativeFunction("setQuality");
 const setWindow      = getNativeFunction("setWindow");
 const setSteps       = getNativeFunction("setSteps");
 const setBending     = getNativeFunction("setBending");
 const setLoopBars    = getNativeFunction("setLoopBars");
 const setLoopBpm     = getNativeFunction("setLoopBpm");
-const setDrift       = getNativeFunction("setDrift");
+const setDriftAmount = getNativeFunction("setDriftAmount");
 const requestStartLoop = getNativeFunction("requestStartLoop");
+const requestStartFixedLoop = getNativeFunction("requestStartFixedLoop");
+const requestNewNoise = getNativeFunction("requestNewNoise");
 const requestStopLoop  = getNativeFunction("requestStopLoop");
 const getLoopPeaks      = getNativeFunction("getLoopPeaks");
 
@@ -110,8 +110,6 @@ const bpmValEl   = $("bpm-value");
 const keyEl      = $("key");
 const denoiseEl  = $("denoise");
 const denoiseVal = $("denoise-value");
-const blendEl    = $("blend");
-const blendVal   = $("blend-value");
 const velocityEl = $("velocity");
 const velocityVal = $("velocity-value");
 const cfgEl      = $("cfg");
@@ -120,7 +118,6 @@ const windowEl   = $("window");
 const stepsEl    = $("steps");
 const stepsVal   = $("steps-value");
 const evolveToggle = $("evolve-toggle");
-const qualityToggle = $("quality-toggle");
 const resetBtn   = $("reset");
 const playBtn    = $("play");
 const playLabel  = $("play-label");
@@ -130,6 +127,7 @@ const loopBarsEl   = $("loop-bars");
 const driftEl      = $("drift");
 const driftVal     = $("drift-value");
 const restartLoopBtn = $("restart-loop");
+const newNoiseBtn = $("new-noise");
 
 const meterEl    = $("meter");
 const mTick      = $("m-tick");
@@ -149,14 +147,15 @@ const state = {
     fileSeconds: null,
     sourcePeaks: null,
     playing: false,
-    evolve: false,
-    quality: true,     // default Quality (medium) — matches MorphEngine default
-    lastB64: null,     // kept so a Model-mode switch can reload the same source
+    noiseMode: "fixed",
+    lastB64: null,
+    morphReady: false,
     phase: "idle",
-    engineMode: "morph",   // "morph" (drop-file morph) | "loop" (self-generating drift)
+    engineMode: "morph",
+    morphAmount: 0.5,
+    driftAmount: 0.35,
     loopBars: 2,
-    drift: 0.35,
-    loopPeaks: null,       // peaks of the currently-looping render (Loop mode)
+    loopPeaks: null,
     loopSecs: 0,
     bendX: 0.5, bendY: 0.5,   // bending XY pad position (center == avg of corners)
     bendCorners: {
@@ -180,6 +179,7 @@ let waveformIdCounter = 0;
 let srcWfHandle = null;
 let playheadEl = null;
 let lastLoopCompletions = -1;   // last s.completions seen in Loop mode (drives peaks refresh)
+const isGeneratedMode = () => state.engineMode === "drift" || state.engineMode === "loop";
 
 function mountWaveform(el, peaks, opts = {}) {
     const { height = 36, barWidth = 1, gap = 1, color = "currentColor" } = opts;
@@ -206,19 +206,20 @@ function mountWaveform(el, peaks, opts = {}) {
 }
 
 function renderSource(pending = false) {
-    if (state.engineMode === "loop") {
+    if (isGeneratedMode()) {
         if (!state.loopPeaks || state.loopPeaks.length === 0) {
             sourceEl.classList.add("empty");
             sourceEmpty.hidden = false;
             sourceLoaded.hidden = true;
-            drophintEl.textContent = state.playing ? "Rendering first loop…" : "Start Loop below";
+            const mode = state.engineMode === "drift" ? "Drift" : "Loop";
+            drophintEl.textContent = state.playing ? `Rendering first ${mode}…` : `Start ${mode} below`;
             formatsEl.hidden = true;
             return;
         }
         sourceEl.classList.remove("empty");
         sourceEmpty.hidden = true;
         sourceLoaded.hidden = false;
-        srcNameEl.textContent = "Loop";
+        srcNameEl.textContent = state.engineMode === "drift" ? "Drift" : "Loop";
         srcDurEl.textContent = state.loopSecs ? ` ${state.loopSecs.toFixed(2)}s · 44.1 kHz` : "";
         mountWaveform(srcWaveEl, state.loopPeaks, { color: COLOR_FG });
         return;
@@ -286,10 +287,11 @@ async function loadFile(file) {
 async function loadFromB64(b64) {
     clearError();
     state.hasSource = false;
+    state.morphReady = false;
     state.playing = false;
     updatePlayButton();
     renderSource(/*pending=*/true);
-    setStatus(state.quality ? "Loading (Quality)..." : "Loading models...", "accent");
+    setStatus("Loading models...", "accent");
 
     let resp;
     try {
@@ -307,6 +309,7 @@ async function loadFromB64(b64) {
         return;
     }
     state.hasSource = true;
+    state.morphReady = true;
     state.fileSeconds = Number(resp.duration) || null;
     state.sourcePeaks = (resp.peaks || []).map(Number);
     renderSource();
@@ -321,19 +324,10 @@ async function loadFromB64(b64) {
 
 // ── Controls ─────────────────────────────────────────────────────────
 denoiseEl.addEventListener("input", () => {
-    denoiseVal.textContent = Number(denoiseEl.value).toFixed(2);
-    setDenoise(Number(denoiseEl.value));
+    state.morphAmount = Number(denoiseEl.value);
+    denoiseVal.textContent = state.morphAmount.toFixed(2);
+    setAmount(state.morphAmount);
     saveUiSoon();
-});
-// Intensity rebuilds the styled target (a brief one-shot generation), so apply it
-// on release (change) rather than every input frame — dragging only updates the
-// label; letting go recomputes the Amount=1 endpoint once.
-blendEl.addEventListener("input", () => {
-    blendVal.textContent = Number(blendEl.value).toFixed(2);
-    saveUiSoon();
-});
-blendEl.addEventListener("change", () => {
-    setSourceBlend(Number(blendEl.value));
 });
 velocityEl.addEventListener("input", () => {
     velocityVal.textContent = Number(velocityEl.value).toFixed(2);
@@ -364,7 +358,10 @@ stepsEl.addEventListener("change", async () => {
     const n = Math.max(2, Math.min(16, Math.round(Number(stepsEl.value))));
     stepsEl.value = n; stepsVal.textContent = String(n);
     const changed = await setSteps(n);
-    if (changed && state.lastB64) await loadFromB64(state.lastB64);
+    if (changed && state.engineMode === "morph" && state.morphReady && state.lastB64)
+        await loadFromB64(state.lastB64);
+    if (changed && isGeneratedMode() && state.playing)
+        await restartGeneratedMode();
     saveUiSoon();
 });
 // Build the prompt the engine actually sees: wrap the user's Style in SA3's trained
@@ -388,12 +385,12 @@ promptEl.addEventListener("input", updatePromptClear);
 promptEl.addEventListener("change", () => { sendPrompt(); saveUiSoon(); });
 
 // BPM: slider <-> number field stay in sync; either re-sends the (templated) prompt.
-// In Loop mode, BPM also sets the loop length in seconds (bars * 60/bpm * 4) ->
+// In generated modes, BPM also sets the loop length in seconds (bars * 60/bpm * 4) ->
 // restart the chain if it changed and the loop is running.
 async function handleLoopBpmChange() {
-    if (state.engineMode !== "loop") return;
+    if (!isGeneratedMode()) return;
     const changed = await setLoopBpm(Number(bpmEl.value));
-    if (changed && state.playing) await restartLoop();
+    if (changed && state.playing) await restartGeneratedMode();
 }
 bpmEl.addEventListener("input", () => { bpmValEl.value = bpmEl.value; });
 bpmEl.addEventListener("change", () => { bpmValEl.value = bpmEl.value; sendPrompt(); handleLoopBpmChange(); saveUiSoon(); });
@@ -413,76 +410,62 @@ promptClear.addEventListener("click", () => {
     saveUiSoon();
 });
 evolveToggle.addEventListener("click", () => {
-    state.evolve = !state.evolve;
-    evolveToggle.textContent = state.evolve ? "Evolve" : "Coherent";
-    evolveToggle.classList.toggle("one-shot", state.evolve);
-    setEvolve(state.evolve);
+    state.noiseMode = state.noiseMode === "fixed" ? "drift" : "fixed";
+    evolveToggle.textContent = state.noiseMode === "drift" ? "Drift" : "Fixed";
+    evolveToggle.classList.toggle("one-shot", state.noiseMode === "drift");
+    setNoiseMode(state.noiseMode);
     saveUiSoon();
 });
 
-qualityToggle.addEventListener("click", async () => {
-    state.quality = !state.quality;
-    qualityToggle.textContent = state.quality ? "Quality" : "Live";
-    qualityToggle.classList.toggle("one-shot", state.quality);
-    const changed = await setQuality(state.quality);
-    // Family is fixed per generator -> reload the current source to apply.
-    if (changed && state.lastB64) await loadFromB64(state.lastB64);
-    saveUiSoon();
-});
-
-// ── Engine: Morph (drop-file style-morph) vs Loop (self-generating drift) ──
-// Shows/hides the morph-only (source/Amount/Intensity/Window/Mode) vs
-// loop-only (Bars/Drift/Restart Loop) controls; the Bend XY pad, Style/BPM/
-// Key/CFG/Motion/Steps/Model stay visible in both modes.
+// ── Engine: Morph | Drift | Loop ─────────────────────────────────────
 function applyEngineModeVisibility() {
+    const morph = state.engineMode === "morph";
+    const drift = state.engineMode === "drift";
     const loop = state.engineMode === "loop";
-    document.querySelectorAll(".morph-only").forEach((el) => { el.hidden = loop; });
-    document.querySelectorAll(".loop-only").forEach((el) => { el.hidden = !loop; });
+    document.querySelectorAll(".morph-only").forEach((el) => { el.hidden = !morph; });
+    document.querySelectorAll(".drift-only").forEach((el) => { el.hidden = !drift; });
+    document.querySelectorAll(".fixed-loop-only").forEach((el) => { el.hidden = !loop; });
+    document.querySelectorAll(".generated-only").forEach((el) => { el.hidden = morph; });
+    engineToggle.querySelectorAll(".engine-option").forEach((el) => {
+        const active = el.dataset.engineMode === state.engineMode;
+        el.classList.toggle("active", active);
+        el.setAttribute("aria-pressed", active ? "true" : "false");
+    });
 }
 
-engineToggle.addEventListener("click", async () => {
-    const goingToLoop = state.engineMode !== "loop";
-    if (goingToLoop) {
-        // Pause morph playback; Start Loop tears down the morph generator.
-        if (state.playing) { await stopMorph(); }
-        state.playing = false;
-        meterEl.hidden = true;
-        state.engineMode = "loop";
-        engineToggle.textContent = "Loop";
-        engineToggle.classList.add("one-shot");
-        applyEngineModeVisibility();
-        renderSource();
-        setStatus("Idle");
-    } else {
-        // Tear down the drift generator (if any) and return to Morph.
-        if (state.playing) { await requestStopLoop(); }
-        state.playing = false;
-        meterEl.hidden = true;
-        state.engineMode = "morph";
-        engineToggle.textContent = "Morph";
-        engineToggle.classList.remove("one-shot");
-        applyEngineModeVisibility();
-        renderSource();
-        if (state.hasSource && state.lastB64) await loadFromB64(state.lastB64);
-        else setStatus("Drop a loop");
-    }
+engineToggle.addEventListener("click", async (event) => {
+    const option = event.target.closest(".engine-option");
+    if (!option || option.dataset.engineMode === state.engineMode) return;
+    if (isGeneratedMode() && state.playing) await requestStopLoop();
+    else if (state.engineMode === "morph" && state.playing) await stopMorph();
+
+    state.playing = false;
+    state.loopPeaks = null;
+    state.loopSecs = 0;
+    lastLoopCompletions = -1;
+    meterEl.hidden = true;
+    state.engineMode = option.dataset.engineMode;
+    applyEngineModeVisibility();
+    renderSource();
+    setStatus(state.engineMode === "morph" ? "Drop a loop" : "Idle");
     updatePlayButton();
     saveUiSoon();
 });
 
-// ── Drift loop controls ─────────────────────────────────────────────
-// Re-runs requestStartLoop(): tears down the current generator/ring and
-// starts a fresh t2a-rooted drift chain at the current Style/Bars/BPM/Drift.
-async function restartLoop() {
+// ── Generated mode controls ──────────────────────────────────────────
+async function restartGeneratedMode() {
     playBtn.disabled = true;
     playBtn.classList.remove("busy");
     playLabel.textContent = "Loading...";
     state.playing = false;
+    state.morphReady = false;
     meterEl.hidden = true;
     setStatus("Loading models...", "accent");
     let resp;
     try {
-        resp = await requestStartLoop();
+        resp = state.engineMode === "drift"
+            ? await requestStartLoop()
+            : await requestStartFixedLoop();
     } catch (e) {
         showError("Loop bridge error: " + e);
         setStatus("Error", "error");
@@ -492,10 +475,8 @@ async function restartLoop() {
     }
     if (resp && resp.ok) {
         state.playing = true;
-        setStatus("Looping", "accent");
+        setStatus(state.engineMode === "drift" ? "Drifting" : "Looping", "accent");
         meterEl.hidden = false;
-        // Fresh chain: drop any stale waveform and re-arm the completions
-        // watcher so the next morphState tick fetches the warm-up render's peaks.
         state.loopPeaks = null;
         state.loopSecs = 0;
         lastLoopCompletions = -1;
@@ -515,26 +496,29 @@ loopBarsEl.addEventListener("change", async () => {
     if (!isFinite(n)) n = 2;
     n = Math.max(1, Math.min(8, n));
     loopBarsEl.value = n;
+    state.loopBars = n;
     const changed = await setLoopBars(n);
-    if (changed && state.playing) await restartLoop();
+    if (changed && state.playing) await restartGeneratedMode();
     saveUiSoon();
 });
 
 // Drift: how far each new render departs from the last. Live, no restart.
 driftEl.addEventListener("input", () => {
-    driftVal.textContent = Number(driftEl.value).toFixed(2);
-    setDrift(Number(driftEl.value));
+    state.driftAmount = Number(driftEl.value);
+    driftVal.textContent = state.driftAmount.toFixed(2);
+    setDriftAmount(state.driftAmount);
     saveUiSoon();
 });
 
-restartLoopBtn.addEventListener("click", () => { restartLoop(); });
+restartLoopBtn.addEventListener("click", () => { restartGeneratedMode(); });
+newNoiseBtn.addEventListener("click", () => { requestNewNoise(); });
 
 function pushAllControls() {
-    setDenoise(Number(denoiseEl.value));
-    setSourceBlend(Number(blendEl.value));
+    setAmount(state.morphAmount);
+    setDriftAmount(state.driftAmount);
     setVelocity(Number(velocityEl.value));
     setCfg(Number(cfgEl.value));
-    setEvolve(state.evolve);
+    setNoiseMode(state.noiseMode);
     if (promptEl.value) sendPrompt();
     setBendingXY(state.bendX, state.bendY);
 }
@@ -622,28 +606,34 @@ bendEditToggle.addEventListener("click", () => {
     bendEditToggle.classList.toggle("one-shot", show);
 });
 
-// Reset the morph sliders + Mode to defaults (leaves Style / Window / Model and
-// the loaded source untouched). Intensity+CFG share one styled-target rebuild.
-const DEFAULTS = { denoise: 0.5, blend: 0.6, velocity: 1.0, cfg: 4.0 };
+// Reset Amount, CFG, Motion, and Morph Noise; leave Style and geometry intact.
+const DEFAULTS = { morphAmount: 0.5, driftAmount: 0.35, velocity: 1.0, cfg: 4.0 };
 resetBtn.addEventListener("click", () => {
-    denoiseEl.value = DEFAULTS.denoise;  denoiseVal.textContent = DEFAULTS.denoise.toFixed(2);  setDenoise(DEFAULTS.denoise);
-    blendEl.value = DEFAULTS.blend;      blendVal.textContent = DEFAULTS.blend.toFixed(2);      setSourceBlend(DEFAULTS.blend);
+    state.morphAmount = DEFAULTS.morphAmount;
+    denoiseEl.value = state.morphAmount;
+    denoiseVal.textContent = state.morphAmount.toFixed(2);
+    setAmount(state.morphAmount);
+    state.driftAmount = DEFAULTS.driftAmount;
+    driftEl.value = state.driftAmount;
+    driftVal.textContent = state.driftAmount.toFixed(2);
+    setDriftAmount(state.driftAmount);
     velocityEl.value = DEFAULTS.velocity; velocityVal.textContent = DEFAULTS.velocity.toFixed(2); setVelocity(DEFAULTS.velocity);
     cfgEl.value = DEFAULTS.cfg;          cfgVal.textContent = DEFAULTS.cfg.toFixed(1);          setCfg(DEFAULTS.cfg);
-    if (state.evolve) {
-        state.evolve = false;
-        evolveToggle.textContent = "Coherent";
+    if (state.noiseMode !== "fixed") {
+        state.noiseMode = "fixed";
+        evolveToggle.textContent = "Fixed";
         evolveToggle.classList.remove("one-shot");
-        setEvolve(false);
+        setNoiseMode("fixed");
     }
     saveUiSoon();
 });
 
 // ── Transport ────────────────────────────────────────────────────────
 function updatePlayButton() {
-    if (state.engineMode === "loop") {
+    if (isGeneratedMode()) {
         playBtn.disabled = false;
-        playLabel.textContent = state.playing ? "Stop Loop" : "Start Loop";
+        const mode = state.engineMode === "drift" ? "Drift" : "Loop";
+        playLabel.textContent = state.playing ? `Stop ${mode}` : `Start ${mode}`;
     } else {
         playBtn.disabled = !state.hasSource;
         playLabel.textContent = state.playing ? "Stop" : "Play";
@@ -651,7 +641,7 @@ function updatePlayButton() {
     playBtn.classList.toggle("busy", state.playing);
 }
 playBtn.addEventListener("click", async () => {
-    if (state.engineMode === "loop") {
+    if (isGeneratedMode()) {
         if (state.playing) {
             playBtn.disabled = true;
             await requestStopLoop();
@@ -661,11 +651,15 @@ playBtn.addEventListener("click", async () => {
             playBtn.disabled = false;
             updatePlayButton();
         } else {
-            await restartLoop();
+            await restartGeneratedMode();
         }
         return;
     }
     if (!state.hasSource) return;
+    if (!state.morphReady && state.lastB64) {
+        await loadFromB64(state.lastB64);
+        return;
+    }
     if (state.playing) { await stopMorph(); state.playing = false; setStatus("Stopped"); }
     else               { await startMorph(); state.playing = true;  setStatus("Morphing", "accent"); }
     updatePlayButton();
@@ -682,7 +676,7 @@ window.__JUCE__.backend.addEventListener("morphState", (s) => {
         mDecode.textContent = s.decodeMs ? s.decodeMs.toFixed(0) + " ms" : "–";
         mGens.textContent   = s.completions != null ? String(s.completions) : "–";
     }
-    if (state.engineMode === "loop") {
+    if (isGeneratedMode()) {
         if (s.loopSecs > 0) state.loopSecs = s.loopSecs;
         if (state.playing && s.completions != null && s.completions !== lastLoopCompletions) {
             lastLoopCompletions = s.completions;
@@ -700,20 +694,18 @@ function saveUiSoon() {
             prompt: promptEl.value,
             bpm: bpmValEl.value,
             key: keyEl.value,
-            denoise: denoiseEl.value,
-            blend: blendEl.value,
+            morphAmount: state.morphAmount,
+            driftAmount: state.driftAmount,
             velocity: velocityEl.value,
             cfg: cfgEl.value,
             window: windowEl.value,
             steps: stepsEl.value,
-            evolve: state.evolve,
-            quality: state.quality,
+            noiseMode: state.noiseMode,
             bendX: state.bendX,
             bendY: state.bendY,
             bendCorners: state.bendCorners,
             engineMode: state.engineMode,
             loopBars: state.loopBars,
-            drift: state.drift,
         }));
     }, 250);
 }
@@ -725,23 +717,26 @@ async function restoreUiState() {
     if (s.prompt != null) { promptEl.value = s.prompt; updatePromptClear(); }
     if (s.bpm != null) { bpmValEl.value = s.bpm; if (s.bpm) bpmEl.value = s.bpm; }
     if (s.key != null) { keyEl.value = s.key; }
-    if (s.denoise != null) { denoiseEl.value = s.denoise; denoiseVal.textContent = Number(s.denoise).toFixed(2); }
-    if (s.blend != null) { blendEl.value = s.blend; blendVal.textContent = Number(s.blend).toFixed(2); }
+    if (s.morphAmount != null) {
+        state.morphAmount = Math.max(0, Math.min(1, Number(s.morphAmount)));
+    } else if (s.denoise != null) {
+        const denoise = Math.max(0, Math.min(1, Number(s.denoise)));
+        const blend = Math.max(0, Math.min(1, Number(s.blend == null ? 0.6 : s.blend)));
+        state.morphAmount = Math.max(0, Math.min(1,
+            0.08 + ((0.55 + 0.40 * blend) - 0.08) * denoise));
+    }
+    denoiseEl.value = state.morphAmount;
+    denoiseVal.textContent = state.morphAmount.toFixed(2);
+    setAmount(state.morphAmount);
     if (s.velocity != null) { velocityEl.value = s.velocity; velocityVal.textContent = Number(s.velocity).toFixed(2); }
     if (s.cfg != null) { cfgEl.value = s.cfg; cfgVal.textContent = Number(s.cfg).toFixed(1); }
     if (s.window != null) { windowEl.value = s.window; setWindow(Number(s.window)); }
     if (s.steps != null) { stepsEl.value = s.steps; stepsVal.textContent = String(Math.round(Number(s.steps))); setSteps(Number(s.steps)); }
-    if (s.evolve != null) {
-        state.evolve = !!s.evolve;
-        evolveToggle.textContent = state.evolve ? "Evolve" : "Coherent";
-        evolveToggle.classList.toggle("one-shot", state.evolve);
-    }
-    if (s.quality != null) {
-        state.quality = !!s.quality;
-        qualityToggle.textContent = state.quality ? "Quality" : "Live";
-        qualityToggle.classList.toggle("one-shot", state.quality);
-        setQuality(state.quality);   // sync engine's desired family (applied on next load)
-    }
+    state.noiseMode = s.noiseMode === "drift" || (s.noiseMode == null && s.evolve)
+        ? "drift" : "fixed";
+    evolveToggle.textContent = state.noiseMode === "drift" ? "Drift" : "Fixed";
+    evolveToggle.classList.toggle("one-shot", state.noiseMode === "drift");
+    setNoiseMode(state.noiseMode);
     if (s.bendCorners) {
         for (const c of BEND_CORNER_NAMES) {
             const v = s.bendCorners[c];
@@ -761,19 +756,19 @@ async function restoreUiState() {
         loopBarsEl.value = state.loopBars;
         setLoopBars(state.loopBars);
     }
-    if (s.drift != null) {
-        state.drift = Number(s.drift);
-        driftEl.value = state.drift;
-        driftVal.textContent = state.drift.toFixed(2);
-        setDrift(state.drift);
-    }
-    // Restore the Engine mode toggle position only -- never auto-start the loop
-    // (avoid a surprise model load on plugin open).
-    if (s.engineMode === "loop") {
-        state.engineMode = "loop";
-        engineToggle.textContent = "Loop";
-        engineToggle.classList.add("one-shot");
-    }
+    const savedDrift = s.driftAmount != null ? s.driftAmount : s.drift;
+    if (savedDrift != null)
+        state.driftAmount = Math.max(0, Math.min(1, Number(savedDrift)));
+    driftEl.value = state.driftAmount;
+    driftVal.textContent = state.driftAmount.toFixed(2);
+    setDriftAmount(state.driftAmount);
+
+    // Legacy "loop" was the feedback generator, now named Drift.
+    const restoredMode = s.engineMode === "loop" ? "drift" : s.engineMode;
+    if (restoredMode === "morph" || restoredMode === "drift")
+        state.engineMode = restoredMode;
+    if (s.engineMode === "fixed-loop") state.engineMode = "loop";
+    if (s.engineMode === "loop" && s.morphAmount != null) state.engineMode = "loop";
     applyEngineModeVisibility();
     renderSource();
     updatePlayButton();
@@ -786,30 +781,30 @@ filePicker.addEventListener("change", () => {
     filePicker.value = "";
 });
 sourceEmpty.addEventListener("click", () => {
-    if (state.engineMode === "loop") return;   // no file source in Loop mode
+    if (isGeneratedMode()) return;
     filePicker.click();
 });
 
 let dragDepth = 0;
 function acceptDrag(e) {
-    if (state.engineMode === "loop") return;   // no file drops in Loop mode
+    if (isGeneratedMode()) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
 }
 document.addEventListener("dragenter", (e) => {
-    if (state.engineMode === "loop") return;
+    if (isGeneratedMode()) return;
     acceptDrag(e); dragDepth++;
     if (dragDepth === 1) sourceEl.classList.add("drag");
 });
 document.addEventListener("dragover", acceptDrag);
 document.addEventListener("dragleave", (e) => {
-    if (state.engineMode === "loop") return;
+    if (isGeneratedMode()) return;
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) sourceEl.classList.remove("drag");
 });
 document.addEventListener("drop", (e) => {
-    if (state.engineMode === "loop") return;
+    if (isGeneratedMode()) return;
     e.preventDefault();
     dragDepth = 0;
     sourceEl.classList.remove("drag");
@@ -827,13 +822,12 @@ document.addEventListener("keydown", (e) => {
 bendReadout.textContent = BEND_LABELS.map((l, i) =>
     `${l} ${bilinearBend(state.bendX, state.bendY)[i].toFixed(2)}`).join("  ");
 denoiseVal.textContent = Number(denoiseEl.value).toFixed(2);
-blendVal.textContent = Number(blendEl.value).toFixed(2);
 velocityVal.textContent = Number(velocityEl.value).toFixed(2);
 cfgVal.textContent = Number(cfgEl.value).toFixed(1);
 driftVal.textContent = Number(driftEl.value).toFixed(2);
 updatePromptClear();
-renderSource();
 applyEngineModeVisibility();
 updatePlayButton();
-restoreUiState();
 setStatus("Drop a loop");
+renderSource();
+restoreUiState();
